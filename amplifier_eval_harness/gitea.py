@@ -48,38 +48,88 @@ class GiteaSession:
 # ---------------------------------------------------------------------------
 
 
+def _display_command(cmd: list[str], *, secrets: tuple[str, ...] = ()) -> tuple[list[str], bool]:
+    """Return diagnostic-only argv and whether captured output may contain credentials."""
+    display = cmd.copy()
+    sensitive = any(secrets)
+    for i, arg in enumerate(cmd):
+        if arg == "--github-token":
+            sensitive = True
+            if i + 1 < len(cmd):
+                display[i + 1] = "<redacted>"
+        elif arg.startswith("--github-token="):
+            sensitive = True
+            display[i] = "--github-token=<redacted>"
+    # Defend against literal or shlex-quoted env values accidentally entering a
+    # script's diagnostics. Never mutate execution argv.
+    redactions = {value for s in secrets if s for value in (s, shlex.quote(s))}
+    for secret in sorted(redactions, key=len, reverse=True):
+        display = [arg.replace(secret, "<redacted>") for arg in display]
+    return display, sensitive
+
+
+def _check_returncode(
+    result: subprocess.CompletedProcess, display_cmd: list[str], *, sensitive_output: bool
+) -> None:
+    if result.returncode == 0:
+        return
+    log(f"  command failed (rc={result.returncode})")
+    if sensitive_output:
+        # Children may echo credentials (including escaped/encoded forms or a
+        # newly generated token). Withhold all output, not just known literals.
+        log("  captured output omitted for sensitive command")
+        stdout = stderr = None
+    else:
+        stdout, stderr = result.stdout, result.stderr
+        if stdout and stdout.strip():
+            log(f"  stdout: {stdout.strip()[:1000]}")
+        if stderr and stderr.strip():
+            log(f"  stderr: {stderr.strip()[:1000]}")
+    # Do not call result.check_returncode(): it retains the raw argv/output in
+    # str/repr and chained tracebacks. Construct only the safe diagnostic error.
+    raise subprocess.CalledProcessError(result.returncode, display_cmd, output=stdout, stderr=stderr)
+
+
 def _run(
-    cmd: list[str], *, capture: bool = True, check: bool = True, cwd: Path | None = None
+    cmd: list[str],
+    *,
+    capture: bool = True,
+    check: bool = True,
+    cwd: Path | None = None,
+    sensitive_output: bool = False,
 ) -> subprocess.CompletedProcess:
-    log(f"+ {' '.join(shlex.quote(c) for c in cmd)}")
+    """Run unchanged argv; returned raw output is for internal use, not logging."""
+    display_cmd, has_credentials = _display_command(cmd)
+    sensitive_output = sensitive_output or has_credentials
+    log(f"+ {' '.join(shlex.quote(c) for c in display_cmd)}")
     result = subprocess.run(
         cmd,
-        capture_output=capture,
+        # Never let a credential-bearing child bypass the diagnostic boundary.
+        capture_output=capture or sensitive_output,
         text=True,
         check=False,
         cwd=str(cwd) if cwd else None,
     )
-    if check and result.returncode != 0:
-        # Surface captured output BEFORE raising so the user sees what went wrong.
-        log(f"  command failed (rc={result.returncode})")
-        if result.stdout and result.stdout.strip():
-            log(f"  stdout: {result.stdout.strip()[:1000]}")
-        if result.stderr and result.stderr.strip():
-            log(f"  stderr: {result.stderr.strip()[:1000]}")
-        result.check_returncode()  # raises CalledProcessError
+    if check:
+        _check_returncode(result, display_cmd, sensitive_output=sensitive_output)
     return result
 
 
 def _run_shell(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    subprocess_env = {**os.environ, **(env or {})}
+    cmd = ["bash", "-lc", script]
+    display_cmd, sensitive_output = _display_command(cmd, secrets=(subprocess_env.get("GITEA_TOKEN", ""),))
     log("+ bash -lc <<<")
-    log(script.strip())
-    return subprocess.run(
-        ["bash", "-lc", script],
+    log(display_cmd[-1].strip())
+    result = subprocess.run(
+        cmd,
         capture_output=True,
         text=True,
-        check=True,
-        env={**os.environ, **(env or {})},
+        check=False,
+        env=subprocess_env,
     )
+    _check_returncode(result, display_cmd, sensitive_output=sensitive_output)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +226,7 @@ def ensure_gitea(
         port = int(created.get("port", preferred_port))
 
     # Generate a fresh token (uniform across reuse and create paths)
-    result = _run(["amplifier-gitea", "token", instance_id])
+    result = _run(["amplifier-gitea", "token", instance_id], sensitive_output=True)
     try:
         token_data = json.loads(result.stdout)
         token = token_data.get("token") or token_data.get("api_token") or result.stdout.strip()
@@ -386,7 +436,6 @@ SRC={shlex.quote(str(local_path))}
 SNAP={shlex.quote(str(snap))}
 REPO={shlex.quote(repo_name)}
 GITEA_URL={shlex.quote(session.url)}
-GITEA_TOKEN={shlex.quote(session.token)}
 
 git clone --local --no-hardlinks "$SRC" "$SNAP"
 
@@ -407,7 +456,7 @@ git -c user.email=eval@local -c user.name="Eval Snapshot" \\
 git remote add gitea "$(echo "$GITEA_URL" | sed -E 's|^http://|http://admin:'"$GITEA_TOKEN"'@|')/admin/$REPO.git"
 git push gitea HEAD:main --force
 """
-        _run_shell(script)
+        _run_shell(script, env={"GITEA_TOKEN": session.token})
     log(f"  → snapshot-pushed {local_path} → admin/{repo_name}")
 
 
