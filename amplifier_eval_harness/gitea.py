@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -50,21 +51,30 @@ class GiteaSession:
 
 def _display_command(cmd: list[str], *, secrets: tuple[str, ...] = ()) -> tuple[list[str], bool]:
     """Return diagnostic-only argv and whether captured output may contain credentials."""
-    display = cmd.copy()
+    known_secrets = set(secrets)
+    masked: dict[int, str] = {}
     sensitive = any(secrets)
     for i, arg in enumerate(cmd):
         if arg == "--github-token":
             sensitive = True
             if i + 1 < len(cmd):
-                display[i + 1] = "<redacted>"
+                known_secrets.add(cmd[i + 1])
+                masked[i + 1] = "<redacted>"
         elif arg.startswith("--github-token="):
             sensitive = True
-            display[i] = "--github-token=<redacted>"
-    # Defend against literal or shlex-quoted env values accidentally entering a
-    # script's diagnostics. Never mutate execution argv.
-    redactions = {value for s in secrets if s for value in (s, shlex.quote(s))}
-    for secret in sorted(redactions, key=len, reverse=True):
-        display = [arg.replace(secret, "<redacted>") for arg in display]
+            known_secrets.add(arg.partition("=")[2])
+            masked[i] = "--github-token=<redacted>"
+    # Known token values may repeat elsewhere in argv or be shell-quoted in a
+    # script. Replace longest matches in one pass over original strings: neither
+    # overlapping secrets nor secrets such as "red" may reprocess placeholders.
+    redactions = {value for s in known_secrets if s for value in (s, shlex.quote(s))}
+    if redactions:
+        pattern = re.compile("|".join(re.escape(s) for s in sorted(redactions, key=len, reverse=True)))
+        display = [pattern.sub("<redacted>", arg) for arg in cmd]
+    else:
+        display = cmd.copy()
+    for i, replacement in masked.items():
+        display[i] = replacement
     return display, sensitive
 
 
@@ -77,7 +87,10 @@ def _check_returncode(
     if sensitive_output:
         # Children may echo credentials (including escaped/encoded forms or a
         # newly generated token). Withhold all output, not just known literals.
-        log("  captured output omitted for sensitive command")
+        log(
+            "  captured output omitted for sensitive command "
+            f"(stdout={len(result.stdout or '')} chars, stderr={len(result.stderr or '')} chars)"
+        )
         stdout = stderr = None
     else:
         stdout, stderr = result.stdout, result.stderr
@@ -98,7 +111,12 @@ def _run(
     cwd: Path | None = None,
     sensitive_output: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run unchanged argv; returned raw output is for internal use, not logging."""
+    """Run unchanged argv; raw return values remain sensitive internal data.
+
+    Sensitive commands always capture, even with capture=False, and checked
+    failures retain only redacted argv and returncode (stdout/stderr are None).
+    Ordinary commands retain output diagnostics. Startup OSErrors propagate.
+    """
     display_cmd, has_credentials = _display_command(cmd)
     sensitive_output = sensitive_output or has_credentials
     log(f"+ {' '.join(shlex.quote(c) for c in display_cmd)}")
@@ -116,6 +134,13 @@ def _run(
 
 
 def _run_shell(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Run unchanged script with merged env; raw return values are internal only.
+
+    Any nonempty GITEA_TOKEN in the merged environment, including an inherited
+    one, makes all failure output sensitive: the shell/children can access it
+    even if the script never mentions it. Logs retain redacted script, exit code
+    and output lengths, not captured contents. Startup OSErrors propagate.
+    """
     subprocess_env = {**os.environ, **(env or {})}
     cmd = ["bash", "-lc", script]
     display_cmd, sensitive_output = _display_command(cmd, secrets=(subprocess_env.get("GITEA_TOKEN", ""),))
@@ -382,10 +407,15 @@ def mirror_from_github(session: GiteaSession, github_url: str, *, github_token: 
             log(f"  → {repo_name} present after mirror call (likely 409 already-exists); proceeding.")
             _wait_for_mirror_ready(session, repo_name)
             return
+        output_details = (
+            "Captured output omitted for sensitive command."
+            if e.stdout is None and e.stderr is None
+            else f"stdout: {(e.stdout or '').strip()[:500]} | stderr: {(e.stderr or '').strip()[:500]}"
+        )
         raise RuntimeError(
             f"mirror-from-github failed for {github_url} (rc={e.returncode}). "
             f"Gitea does not contain admin/{repo_name} after the call. "
-            f"stdout: {(e.stdout or '').strip()[:500]} | stderr: {(e.stderr or '').strip()[:500]}"
+            f"{output_details}"
         ) from e
 
 
