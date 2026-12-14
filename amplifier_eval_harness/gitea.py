@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 from ._log import log
 
@@ -49,57 +49,70 @@ class GiteaSession:
 # ---------------------------------------------------------------------------
 
 
-def _display_command(cmd: list[str], *, secrets: tuple[str, ...] = ()) -> tuple[list[str], bool]:
-    """Return diagnostic-only argv and whether captured output may contain credentials."""
-    known_secrets = set(secrets)
-    masked: dict[int, str] = {}
-    sensitive = any(secrets)
-    for i, arg in enumerate(cmd):
-        if arg == "--github-token":
-            sensitive = True
-            if i + 1 < len(cmd):
-                known_secrets.add(cmd[i + 1])
-                masked[i + 1] = "<redacted>"
-        elif arg.startswith("--github-token="):
-            sensitive = True
-            known_secrets.add(arg.partition("=")[2])
-            masked[i] = "--github-token=<redacted>"
-    # Known token values may repeat elsewhere in argv or be shell-quoted in a
-    # script. Replace longest matches in one pass over original strings: neither
-    # overlapping secrets nor secrets such as "red" may reprocess placeholders.
-    redactions = {value for s in known_secrets if s for value in (s, shlex.quote(s))}
-    if redactions:
-        pattern = re.compile("|".join(re.escape(s) for s in sorted(redactions, key=len, reverse=True)))
-        display = [pattern.sub("<redacted>", arg) for arg in cmd]
-    else:
-        display = cmd.copy()
-    for i, replacement in masked.items():
-        display[i] = replacement
-    return display, sensitive
+_URL_USERINFO_RE = re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@")
+_AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:bearer|token|basic)\s+)\S+")
+
+
+def _redact_argv(cmd: list[str]) -> tuple[list[str], bool]:
+    """Return diagnostic-only argv with ``--github-token`` values masked."""
+    display = list(cmd)
+    has_credentials = False
+    i = 0
+    while i < len(display):
+        if display[i] == "--github-token":
+            has_credentials = True
+            if i + 1 < len(display):
+                display[i + 1] = "<redacted>"
+                i += 1
+        elif display[i].startswith("--github-token="):
+            has_credentials = True
+            display[i] = "--github-token=<redacted>"
+        i += 1
+    return display, has_credentials
+
+
+def _scrub_text(text: str, secrets: tuple[str, ...] = ()) -> str:
+    """Scrub structural credential slots and known literal/encoded/quoted secrets."""
+    cleaned = text
+    variants = {
+        variant
+        for secret in secrets
+        if secret
+        for variant in (secret, quote(secret, safe=""), quote_plus(secret), shlex.quote(secret))
+    }
+    if variants:
+        pattern = re.compile("|".join(re.escape(v) for v in sorted(variants, key=len, reverse=True)))
+        cleaned = pattern.sub("<redacted>", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(r"\1<redacted>@", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1<redacted>", cleaned)
+    return cleaned
 
 
 def _check_returncode(
-    result: subprocess.CompletedProcess, display_cmd: list[str], *, sensitive_output: bool
+    result: subprocess.CompletedProcess,
+    display_cmd: list[str],
+    *,
+    omit_output: bool = False,
+    scrub_secrets: tuple[str, ...] = (),
 ) -> None:
     if result.returncode == 0:
         return
     log(f"  command failed (rc={result.returncode})")
-    if sensitive_output:
-        # Children may echo credentials (including escaped/encoded forms or a
-        # newly generated token). Withhold all output, not just known literals.
+    if omit_output:
         log(
             "  captured output omitted for sensitive command "
             f"(stdout={len(result.stdout or '')} chars, stderr={len(result.stderr or '')} chars)"
         )
         stdout = stderr = None
     else:
-        stdout, stderr = result.stdout, result.stderr
+        stdout = _scrub_text(result.stdout, scrub_secrets) if result.stdout else result.stdout
+        stderr = _scrub_text(result.stderr, scrub_secrets) if result.stderr else result.stderr
         if stdout and stdout.strip():
             log(f"  stdout: {stdout.strip()[:1000]}")
         if stderr and stderr.strip():
             log(f"  stderr: {stderr.strip()[:1000]}")
-    # Do not call result.check_returncode(): it retains the raw argv/output in
-    # str/repr and chained tracebacks. Construct only the safe diagnostic error.
+    # Construct a sanitized error rather than calling result.check_returncode(),
+    # which retains the raw argv and unredacted output in tracebacks.
     raise subprocess.CalledProcessError(result.returncode, display_cmd, output=stdout, stderr=stderr)
 
 
@@ -111,49 +124,42 @@ def _run(
     cwd: Path | None = None,
     sensitive_output: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run unchanged argv; raw return values remain sensitive internal data.
-
-    Sensitive commands always capture, even with capture=False, and checked
-    failures retain only redacted argv and returncode (stdout/stderr are None).
-    Ordinary commands retain output diagnostics. Startup OSErrors propagate.
-    """
-    display_cmd, has_credentials = _display_command(cmd)
-    sensitive_output = sensitive_output or has_credentials
+    """Run unchanged argv; mask credentials in logs and checked failures."""
+    display_cmd, has_credentials = _redact_argv(cmd)
+    omit_output = sensitive_output or has_credentials
     log(f"+ {' '.join(shlex.quote(c) for c in display_cmd)}")
     result = subprocess.run(
         cmd,
-        # Never let a credential-bearing child bypass the diagnostic boundary.
-        capture_output=capture or sensitive_output,
+        capture_output=capture or omit_output,
         text=True,
         check=False,
         cwd=str(cwd) if cwd else None,
     )
     if check:
-        _check_returncode(result, display_cmd, sensitive_output=sensitive_output)
+        _check_returncode(result, display_cmd, omit_output=omit_output)
     return result
 
 
-def _run_shell(script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    """Run unchanged script with merged env; raw return values are internal only.
-
-    Any nonempty GITEA_TOKEN in the merged environment, including an inherited
-    one, makes all failure output sensitive: the shell/children can access it
-    even if the script never mentions it. Logs retain redacted script, exit code
-    and output lengths, not captured contents. Startup OSErrors propagate.
-    """
-    subprocess_env = {**os.environ, **(env or {})}
+def _run_shell(
+    script: str,
+    *,
+    env: dict[str, str] | None = None,
+    scrub_secrets: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess:
+    """Run unchanged script with merged env; scrub known secrets from diagnostics."""
+    display_script = _scrub_text(script, scrub_secrets) if scrub_secrets else script
     cmd = ["bash", "-lc", script]
-    display_cmd, sensitive_output = _display_command(cmd, secrets=(subprocess_env.get("GITEA_TOKEN", ""),))
+    display_cmd = ["bash", "-lc", display_script]
     log("+ bash -lc <<<")
-    log(display_cmd[-1].strip())
+    log(display_script.strip())
     result = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         check=False,
-        env=subprocess_env,
+        env={**os.environ, **(env or {})},
     )
-    _check_returncode(result, display_cmd, sensitive_output=sensitive_output)
+    _check_returncode(result, display_cmd, scrub_secrets=scrub_secrets)
     return result
 
 
@@ -483,10 +489,10 @@ cd "$SNAP"
 git -c user.email=eval@local -c user.name="Eval Snapshot" add -A
 git -c user.email=eval@local -c user.name="Eval Snapshot" \\
     commit --allow-empty -m "Eval harness snapshot of working tree"
-git remote add gitea "$(echo "$GITEA_URL" | sed -E 's|^http://|http://admin:'"$GITEA_TOKEN"'@|')/admin/$REPO.git"
+git remote add gitea "$(echo "$GITEA_URL" | sed -E 's|^http://|http://admin:'"$_EVAL_GITEA_TOKEN"'@|')/admin/$REPO.git"
 git push gitea HEAD:main --force
 """
-        _run_shell(script, env={"GITEA_TOKEN": session.token})
+        _run_shell(script, env={"_EVAL_GITEA_TOKEN": session.token}, scrub_secrets=(session.token,))
     log(f"  → snapshot-pushed {local_path} → admin/{repo_name}")
 
 
